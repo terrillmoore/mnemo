@@ -80,10 +80,12 @@ type claudeSession struct {
 	Model      string
 	Provider   string
 
-	InputTokens  int
-	OutputTokens int
-	StartTime    time.Time
-	EndTime      time.Time
+	InputTokens      int
+	OutputTokens     int
+	CacheReadTokens  int
+	CacheWriteTokens int
+	StartTime        time.Time
+	EndTime          time.Time
 
 	Messages []db.Message
 }
@@ -135,6 +137,8 @@ func indexJSONLSession(path, tool string) (int, int) {
 		Provider:          s.Provider,
 		TotalInputTokens:  s.InputTokens,
 		TotalOutputTokens: s.OutputTokens,
+		TotalCacheRead:    s.CacheReadTokens,
+		TotalCacheWrite:   s.CacheWriteTokens,
 		CLIVersion:        s.Version,
 		GitBranch:         s.GitBranch,
 		WorkingDirectory:  s.Cwd,
@@ -159,9 +163,14 @@ func indexJSONLSession(path, tool string) (int, int) {
 // Each user or assistant record yields one row per content block: text
 // blocks are joined into a single row with the message's role, and each
 // thinking, tool_use, and tool_result block becomes its own row with that
-// block type as its role. Token usage is charged to the first row of the
-// record. Records of other types (summary, attachment, and so on) are
-// skipped.
+// block type as its role. Records of other types (summary, attachment, and
+// so on) are skipped.
+//
+// Claude Code writes one record per content block of a response, and every
+// record repeats the response's message.id and usage; output_tokens may grow
+// from one record to the next. Usage therefore counts once per response,
+// taken from its last record, and is charged to the response's first row. A
+// record with no message.id counts as a response of its own.
 func parseClaudeSession(path, tool string) (*claudeSession, error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -174,6 +183,9 @@ func parseClaudeSession(path, tool string) (*claudeSession, error) {
 		Project: extractProjectName(path),
 	}
 	s.ParentID = subagentParent(path, s.ID)
+
+	responses := map[string]*claudeResponse{}
+	var order []string // response ids in order of first appearance
 
 	// Lines are read without a length cap: an attachment record holding a
 	// pasted PDF can run to tens of megabytes, and a cap would end the
@@ -227,7 +239,9 @@ func parseClaudeSession(path, tool string) (*claudeSession, error) {
 
 		role := entryType
 		var model string
-		var inputTokens, outputTokens int
+		var u claudeUsage
+		var hasUsage bool
+		var responseID string
 		var rows []db.Message
 
 		if msg, ok := entry["message"].(map[string]interface{}); ok {
@@ -241,24 +255,33 @@ func parseClaudeSession(path, tool string) (*claudeSession, error) {
 				}
 			}
 			if usage, ok := msg["usage"].(map[string]interface{}); ok {
-				if v, ok := usage["input_tokens"].(float64); ok {
-					inputTokens = int(v)
-				}
-				if v, ok := usage["output_tokens"].(float64); ok {
-					outputTokens = int(v)
-				}
+				u, hasUsage = parseClaudeUsage(usage), true
 			}
+			responseID, _ = msg["id"].(string)
 			rows = contentRows(msg["content"], role, path, s.ID)
 		} else if c, ok := entry["content"].(string); ok && c != "" {
 			rows = []db.Message{{Role: role, Content: c}}
 		}
 
+		if hasUsage {
+			if responseID == "" {
+				responseID = "uuid:" + uuid
+			}
+			r, seen := responses[responseID]
+			if !seen {
+				r = &claudeResponse{firstRow: -1}
+				responses[responseID] = r
+				order = append(order, responseID)
+			}
+			r.usage = u
+			if r.firstRow < 0 && len(rows) > 0 {
+				r.firstRow = len(s.Messages)
+			}
+		}
+
 		if len(rows) == 0 {
 			return
 		}
-
-		s.InputTokens += inputTokens
-		s.OutputTokens += outputTokens
 
 		provider := inferProviderFromModel(model)
 		if s.Provider == "" && provider != "" {
@@ -280,10 +303,6 @@ func parseClaudeSession(path, tool string) (*claudeSession, error) {
 			r.ParentUUID = parentUUID
 			r.WorkingDirectory = cwd
 			r.Agent = s.ParentID
-			if i == 0 {
-				r.InputTokens = inputTokens
-				r.OutputTokens = outputTokens
-			}
 		}
 		s.Messages = append(s.Messages, rows...)
 	}
@@ -303,6 +322,20 @@ func parseClaudeSession(path, tool string) (*claudeSession, error) {
 			break
 		}
 	}
+	for _, id := range order {
+		r := responses[id]
+		s.InputTokens += r.usage.input
+		s.OutputTokens += r.usage.output
+		s.CacheReadTokens += r.usage.cacheRead
+		s.CacheWriteTokens += r.usage.cacheWrite
+		if r.firstRow >= 0 {
+			m := &s.Messages[r.firstRow]
+			m.InputTokens = r.usage.input
+			m.OutputTokens = r.usage.output
+			m.CacheReadTokens = r.usage.cacheRead
+			m.CacheWriteTokens = r.usage.cacheWrite
+		}
+	}
 	// A subagent's rows learn the parent only once a record has named it, so
 	// fill in any rows that came before.
 	if s.ParentID != "" {
@@ -311,6 +344,32 @@ func parseClaudeSession(path, tool string) (*claudeSession, error) {
 		}
 	}
 	return s, readErr
+}
+
+// claudeUsage is the token counts from one message.usage object.
+type claudeUsage struct {
+	input, output, cacheRead, cacheWrite int
+}
+
+// claudeResponse is one API response: the usage from its latest record and
+// the index in claudeSession.Messages of its first row, or -1 if no record
+// of it has yielded a row yet.
+type claudeResponse struct {
+	usage    claudeUsage
+	firstRow int
+}
+
+func parseClaudeUsage(usage map[string]interface{}) claudeUsage {
+	n := func(k string) int {
+		v, _ := usage[k].(float64)
+		return int(v)
+	}
+	return claudeUsage{
+		input:      n("input_tokens"),
+		output:     n("output_tokens"),
+		cacheRead:  n("cache_read_input_tokens"),
+		cacheWrite: n("cache_creation_input_tokens"),
+	}
 }
 
 // contentRows turns a message's content field into rows. Text blocks merge
