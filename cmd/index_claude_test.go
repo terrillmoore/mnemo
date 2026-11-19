@@ -3,6 +3,7 @@ package cmd
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -290,5 +291,71 @@ func TestParseClaudeSessionNoTrailingNewline(t *testing.T) {
 	}
 	if len(s.Messages) != 1 || s.Messages[0].Content != "tail" {
 		t.Errorf("messages = %+v", s.Messages)
+	}
+}
+
+// Claude Code writes one record per content block of a response, and each
+// record repeats the response's message.id and usage. The usage counts once
+// per response, from the last record, and the cache fields are kept.
+func TestParseClaudeSessionUsagePerResponse(t *testing.T) {
+	proj := filepath.Join(t.TempDir(), "-home-tmm-proj")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	usage := func(out int) string {
+		return `"usage":{"input_tokens":2,"cache_read_input_tokens":1000,"cache_creation_input_tokens":300,"output_tokens":` +
+			strconv.Itoa(out) + `}`
+	}
+	lines := []string{
+		`{"type":"user","uuid":"u1","timestamp":"2026-11-19T10:00:00.000Z","message":{"role":"user","content":"go"}}`,
+		// Response msg_A in three records; output_tokens grows to its final value.
+		`{"type":"assistant","uuid":"a1","parentUuid":"u1","timestamp":"2026-11-19T10:00:01.000Z","message":{"id":"msg_A","role":"assistant","model":"claude-opus-5-5",` + usage(5) + `,"content":[{"type":"thinking","thinking":"","signature":"x"}]}}`,
+		`{"type":"assistant","uuid":"a2","parentUuid":"a1","timestamp":"2026-11-19T10:00:02.000Z","message":{"id":"msg_A","role":"assistant","model":"claude-opus-5-5",` + usage(9) + `,"content":[{"type":"text","text":"Looking."}]}}`,
+		`{"type":"assistant","uuid":"a3","parentUuid":"a2","timestamp":"2026-11-19T10:00:03.000Z","message":{"id":"msg_A","role":"assistant","model":"claude-opus-5-5",` + usage(40) + `,"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}`,
+		`{"type":"user","uuid":"u2","parentUuid":"a3","timestamp":"2026-11-19T10:00:04.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"a b"}]}}`,
+		// Response msg_B in one record.
+		`{"type":"assistant","uuid":"a4","parentUuid":"u2","timestamp":"2026-11-19T10:00:05.000Z","message":{"id":"msg_B","role":"assistant","model":"claude-opus-5-5","usage":{"input_tokens":1,"cache_read_input_tokens":1300,"cache_creation_input_tokens":50,"output_tokens":7},"content":[{"type":"text","text":"Done."}]}}`,
+	}
+	path := filepath.Join(proj, "s2.jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := parseClaudeSession(path, "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.InputTokens != 3 || s.OutputTokens != 47 {
+		t.Errorf("session input/output = %d/%d, want 3/47", s.InputTokens, s.OutputTokens)
+	}
+	if s.CacheReadTokens != 2300 || s.CacheWriteTokens != 350 {
+		t.Errorf("session cache read/write = %d/%d, want 2300/350", s.CacheReadTokens, s.CacheWriteTokens)
+	}
+
+	var in, out, cr, cw, charged int
+	for _, m := range s.Messages {
+		in += m.InputTokens
+		out += m.OutputTokens
+		cr += m.CacheReadTokens
+		cw += m.CacheWriteTokens
+		if m.InputTokens+m.OutputTokens+m.CacheReadTokens+m.CacheWriteTokens > 0 {
+			charged++
+		}
+	}
+	if in != 3 || out != 47 || cr != 2300 || cw != 350 {
+		t.Errorf("row sums = %d/%d/%d/%d, want 3/47/2300/350", in, out, cr, cw)
+	}
+	if charged != 2 {
+		t.Errorf("%d rows carry usage, want 2 (one per response)", charged)
+	}
+	// msg_A's usage goes on its first row. The empty thinking block in a1
+	// yields no row, so that is a2's text row.
+	for _, m := range s.Messages {
+		if m.MessageUUID == "a1" {
+			t.Errorf("empty thinking block a1 should yield no row")
+		}
+		if m.MessageUUID == "a2" && m.OutputTokens != 40 {
+			t.Errorf("a2 output = %d, want 40 (msg_A's last usage)", m.OutputTokens)
+		}
 	}
 }
