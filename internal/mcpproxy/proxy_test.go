@@ -43,9 +43,25 @@ func TestChild(t *testing.T) {
 			fmt.Fprintf(os.Stdout, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-11-25\"}}\n", m.ID)
 		case "notifications/initialized":
 			initialized = true
+		case "notifications/cancelled":
+			if mode != "cancel-and-reconnect" || !initialized {
+				os.Exit(7)
+			}
+			var params struct {
+				RequestID json.RawMessage `json:"requestId"`
+			}
+			if json.Unmarshal(m.Params, &params) != nil || string(params.RequestID) != `"cancelled-read"` {
+				os.Exit(8)
+			}
+			fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","id":"cancelled-read","result":{}}`)
+			fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","method":"notifications/cancel-observed"}`)
 		case "tools/call":
 			if !initialized {
 				os.Exit(4)
+			}
+			if mode == "cancel-and-reconnect" && m.id() == `"cancelled-read"` && generation == 1 {
+				fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","method":"notifications/request-observed"}`)
+				continue
 			}
 			if !m.retryable() {
 				f, err := os.OpenFile(filepath.Join(dir, "writes"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
@@ -171,6 +187,22 @@ func TestInterruptedReadRetriesOnlyOnce(t *testing.T) {
 	s.send(`{"jsonrpc":"2.0","id":4,"method":"ping"}`)
 	if got := s.recv(); got.id() != "4" || len(got.Result) == 0 {
 		t.Fatalf("later requests could not use the reconnected session: %+v", got)
+	}
+}
+
+func TestCancelledReadDropsLateReplyAndIsNotReplayed(t *testing.T) {
+	s := startTestSession(t, "cancel-and-reconnect", t.TempDir())
+	s.send(`{"jsonrpc":"2.0","id":"cancelled-read","method":"tools/call","params":{"name":"mnemo_search"}}`)
+	if got := s.recv(); got.Method != "notifications/request-observed" {
+		t.Fatalf("child did not receive the request: %+v", got)
+	}
+	s.send(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"cancelled-read"}}`)
+	if got := s.recv(); got.Method != "notifications/cancel-observed" {
+		t.Fatalf("expected cancellation receipt after discarding the late reply: %+v", got)
+	}
+	s.send(`{"jsonrpc":"2.0","id":"retry-read","method":"tools/call","params":{"name":"mnemo_search"}}`)
+	if got := s.recv(); got.id() != `"retry-read"` || string(got.Result) != `{"generation":2}` {
+		t.Fatalf("expected only the uncancelled read to recover on the replacement child: %+v", got)
 	}
 }
 
