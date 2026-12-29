@@ -149,7 +149,7 @@ Your AI coding sessions — indexed, searchable, never forgotten.`,
 // banner, and a scripted caller that wants an index asks for one.
 func skipOnboarding(cmd *cobra.Command) bool {
 	switch cmd.Name() {
-	case "onboarding", "version", "help", "completion", "status", "inject", "serve", "migrate", "host", "index":
+	case "onboarding", "version", "help", "completion", "status", "inject", "serve", "proxy", "migrate", "host", "index":
 		return true
 	}
 	if flag, err := cmd.Flags().GetBool("non-interactive"); err == nil && flag {

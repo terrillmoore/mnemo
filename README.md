@@ -178,6 +178,8 @@ Host archive
     User archive-account
     IdentityFile ~/.ssh/mnemo-push_ed25519
     IdentitiesOnly yes
+    ServerAliveInterval 10
+    ServerAliveCountMax 3
 ```
 
 On the jump host, hold that key to forwarding toward the archive and nothing
@@ -202,6 +204,22 @@ Every key on a machine that transfers on a timer must be passphrase-less for
 the same reason, and must therefore be worth nothing on its own: pinned to one
 directory, or to one forced command, or to one forwarding destination.
 
+For a remote archive whose forced SSH command is `mnemo serve`, configure
+your MCP client to launch a local proxy instead of launching SSH directly:
+
+```json
+{
+  "command": "mnemo",
+  "args": ["proxy", "--", "ssh", "-T", "-o", "BatchMode=yes", "archive"]
+}
+```
+
+The proxy keeps the client's stdio connection open, reconnects with backoff,
+and repeats the MCP handshake when SSH exits. An interrupted read-only mnemo
+query can be sent once more; other requests receive an error instead of being
+repeated. Keepalives let SSH detect a broken link even when the connection is
+idle. The archive and its SSH authentication stay unchanged.
+
 ## Commands
 
 | Command | What it does |
@@ -215,6 +233,7 @@ directory, or to one forced command, or to one forwarding destination.
 | `mnemo blocks` | Show 5-hour usage blocks with token burn rates |
 | `mnemo projects` | Manage tracked project directories |
 | `mnemo install` | Install plugins and MCP config |
+| `mnemo proxy -- <command> [args...]` | Reconnect a remote mnemo MCP server |
 | `mnemo add <path>` | Index a custom path |
 | `mnemo version` | Print version and build info |
 
